@@ -4,6 +4,11 @@ Keeps:
 - Speed text per frame
 - Direction arrow in BEV
 - Kalman smoothing for speed magnitude
+
+CHANGE (Option A):
+- Replaced per-frame median(dx, dy) displacement with RANSAC-based robust motion estimation
+  using cv2.estimateAffinePartial2D(..., method=cv2.RANSAC), then refining translation from
+  inlier displacements (median over inliers).
 """
 
 import os
@@ -34,7 +39,7 @@ LK_CRITERIA = (
     cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT,
     30,
     0.01,
-)
+)  # Lucas–Kanade
 
 # Output directory for saving BEV images, logs, and video
 OUT_DIR = f"outputs_fn49_149"
@@ -49,7 +54,7 @@ VIDEO_CODEC = "mp4v"
 
 GAP_PX = 20  # requested separation between Dev0 and Dev3 panels
 
-# Do not draw LK tracks (requested)
+# Do not draw LK tracks
 DRAW_TRACKS = False
 
 ARROW_LEN_PX = 80
@@ -58,9 +63,15 @@ ARROW_TIP_LENGTH = 0.25
 SMOOTH_WINDOW = 5
 
 # ---------- KALMAN SPEED SMOOTHING ---------- #
-USE_KALMAN_SPEED = True
-KF_SIGMA_Z = 1.2  # measurement noise (m/s)
-KF_SIGMA_A = 0.5  # process noise (m/s^2)
+KF_SIGMA_Z = 1.2  # measurement noise
+KF_SIGMA_A = 0.5  # process noise
+
+# ---------- RANSAC (Option A) ---------- #
+RANSAC_REPROJ_THRESH_PX = 3.0
+RANSAC_MAX_ITERS = 2000
+RANSAC_CONFIDENCE = 0.99
+RANSAC_REFINE_ITERS = 10
+RANSAC_MIN_INLIERS = 20
 
 
 def log_step(log_entries: List[dict], step_name: str, message: str, status: str = "SUCCESS") -> None:
@@ -119,16 +130,6 @@ def load_bev_sequence(device_id: str) -> Tuple[List[int], List[np.ndarray]]:
     log_entries: List[dict] = []
 
     for idx in range(FRAME_START, FRAME_END + 1):
-        # prefer precomputed if present (keep your existing naming)
-        bev_path = f"debug_bev_fn{idx}.jpg"
-        if os.path.exists(bev_path):
-            bev = cv2.imread(bev_path)
-            if bev is not None:
-                frame_indices.append(idx)
-                bev_frames.append(bev)
-                log_step(log_entries, f"Load BEV ({device_id})", f"Loaded precomputed BEV for frame {idx}")
-                continue
-
         if pts is None:
             log_step(log_entries, f"Load BEV ({device_id})", f"No calibration points for frame {idx}", status="WARNING")
             continue
@@ -153,13 +154,55 @@ def load_bev_sequence(device_id: str) -> Tuple[List[int], List[np.ndarray]]:
     return frame_indices, bev_frames
 
 
+def _ransac_dxdy_affine(
+    valid_prev: np.ndarray,
+    valid_curr: np.ndarray,
+    thresh_px: float = RANSAC_REPROJ_THRESH_PX,
+    min_inliers: int = RANSAC_MIN_INLIERS,
+) -> Tuple[Optional[float], Optional[float], Optional[np.ndarray], float, int]:
+    """
+    Robustly estimate translation prev -> curr using RANSAC affine (partial).
+    Returns:
+      dx, dy, inlier_mask (N,), inlier_ratio, inlier_count
+    """
+    if valid_prev is None or valid_curr is None:
+        return None, None, None, 0.0, 0
+    if len(valid_prev) < max(10, min_inliers):
+        return None, None, None, 0.0, 0
+
+    M, inliers = cv2.estimateAffine2D(
+        valid_prev,
+        valid_curr,
+        method=cv2.RANSAC,
+        ransacReprojThreshold=float(thresh_px),
+        maxIters=int(RANSAC_MAX_ITERS),
+        confidence=float(RANSAC_CONFIDENCE),
+        refineIters=int(RANSAC_REFINE_ITERS),
+    )
+
+    if M is None or inliers is None:
+        return None, None, None, 0.0, 0
+
+    inlier_mask = inliers.reshape(-1).astype(bool)
+    inlier_count = int(inlier_mask.sum())
+    if inlier_count < int(min_inliers):
+        return None, None, None, float(inlier_count) / float(len(valid_prev)), inlier_count
+
+    dx = float(M[0, 2])
+    dy = float(M[1, 2])
+    inlier_ratio = float(inlier_count) / float(len(valid_prev))
+    return dx, dy, inlier_mask, inlier_ratio, inlier_count
+
+
 def estimate_speed_klt(
     prev_bev: np.ndarray,
     curr_bev: np.ndarray
-) -> Tuple[float, float, float, Optional[np.ndarray], Optional[np.ndarray]]:
+) -> Tuple[float, float, float, Optional[np.ndarray], Optional[np.ndarray], bool, float, int, int]:
     """
     Returns:
-      dy_median, dx_median, speed_kmh, valid_prev_pts (Nx2), valid_curr_pts (Nx2)
+      dy_px, dx_px, speed_kmh,
+      valid_prev_pts (Nx2), valid_curr_pts (Nx2),
+      ransac_ok, inlier_ratio, n_tracks, n_inliers
     """
     prev_gray = cv2.cvtColor(prev_bev, cv2.COLOR_BGR2GRAY)
     curr_gray = cv2.cvtColor(curr_bev, cv2.COLOR_BGR2GRAY)
@@ -172,7 +215,7 @@ def estimate_speed_klt(
         blockSize=7,
     )
     if pts is None or len(pts) == 0:
-        return 0.0, 0.0, 0.0, None, None
+        return 0.0, 0.0, 0.0, None, None, False, 0.0, 0, 0
 
     pts = pts.reshape(-1, 1, 2)
 
@@ -184,33 +227,58 @@ def estimate_speed_klt(
         winSize=WIN_SIZE,
         maxLevel=MAX_LEVEL,
         criteria=LK_CRITERIA,
-    )
+    )  # PyrLK sparse
 
     status = status.reshape(-1)
     valid_prev = pts[status == 1].reshape(-1, 2)
     valid_curr = pts_next[status == 1].reshape(-1, 2)
 
-    if len(valid_prev) < 10:
-        return 0.0, 0.0, 0.0, None, None
+    n_tracks = int(len(valid_prev))
+    if n_tracks < 10:
+        return 0.0, 0.0, 0.0, None, None, False, 0.0, n_tracks, 0
 
-    displacements = valid_curr - valid_prev
+    displacements = valid_curr - valid_prev  # Nx2
     dx_vals = displacements[:, 0]
     dy_vals = displacements[:, 1]
 
-    positive_dy = dy_vals[dy_vals > 0]
-    if len(positive_dy) >= 5:
-        dy_median = float(np.median(positive_dy))
+    # -------- Option A: RANSAC affine (partial) -> translation + refine by inlier medians --------
+    dx_r, dy_r, inlier_mask, inlier_ratio, n_inliers = _ransac_dxdy_affine(
+        valid_prev, valid_curr,
+        thresh_px=RANSAC_REPROJ_THRESH_PX,
+        min_inliers=RANSAC_MIN_INLIERS
+    )
+
+    ransac_ok = (dx_r is not None and dy_r is not None and inlier_mask is not None) 
+
+    if ransac_ok:
+        inl_disp = displacements[inlier_mask]
+        dx_inl = inl_disp[:, 0]
+        dy_inl = inl_disp[:, 1]
+
+        positive_dy = dy_inl[dy_inl > 0]
+        if len(positive_dy) >= 5:
+            dy_est = float(np.median(positive_dy))
+        else:
+            dy_est = float(np.median(dy_inl))
+
+        dx_est = float(np.median(dx_inl))
     else:
-        dy_median = float(np.median(dy_vals))
+        # Fallback: original median logic on all tracks
+        positive_dy = dy_vals[dy_vals > 0]
+        if len(positive_dy) >= 5:
+            dy_est = float(np.median(positive_dy))
+        else:
+            dy_est = float(np.median(dy_vals))
+        dx_est = float(np.median(dx_vals))
+        inlier_ratio = 0.0
+        n_inliers = 0
 
-    dx_median = float(np.median(dx_vals))
-
-    pixels_per_frame = abs(dy_median)
+    pixels_per_frame = abs(dy_est)
     meters_per_frame = pixels_per_frame / PPM
     speed_mps = meters_per_frame * FPS
     speed_kmh = speed_mps * 3.6
 
-    return dy_median, dx_median, speed_kmh, valid_prev, valid_curr
+    return dy_est, dx_est, speed_kmh, valid_prev, valid_curr, ransac_ok, float(inlier_ratio), n_tracks, int(n_inliers)
 
 
 def _rolling_median(vals: List[float]) -> float:
@@ -233,7 +301,7 @@ class KalmanSpeedFilterCA:
 
         self.H = np.array([[1.0, 0.0]], dtype=np.float32)
 
-        self.x = np.zeros((2, 1), dtype=np.float32)     # [v, a]
+        self.x = np.zeros((2, 1), dtype=np.float32)
         self.P = np.eye(2, dtype=np.float32) * 10.0
 
         q = float(sigma_a) ** 2
@@ -250,7 +318,7 @@ class KalmanSpeedFilterCA:
     def predict(self) -> float:
         self.x = self.F @ self.x
         self.P = self.F @ self.P @ self.F.T + self.Q
-        return float(self.x[0, 0])  # predicted v (m/s)
+        return float(self.x[0, 0])
 
     def update(self, z_mps: float) -> float:
         z = np.array([[float(z_mps)]], dtype=np.float32)
@@ -322,7 +390,6 @@ def _annotate_frame(
     end = (int(start[0] + arrow_dx), int(start[1] + arrow_dy))
     cv2.arrowedLine(out, start, end, (0, 255, 0), ARROW_THICKNESS, tipLength=ARROW_TIP_LENGTH)
 
-    # NOTE: LK tracks intentionally not drawn (DRAW_TRACKS=False)
     return out
 
 
@@ -357,12 +424,16 @@ def process_sequence(device_id: str) -> Tuple[pd.DataFrame, List[int], List[np.n
         idx_prev = frame_indices[i]
         idx_curr = frame_indices[i + 1]
 
-        dy, dx, speed_kmh_raw, p0, p1 = estimate_speed_klt(bev_frames[i], bev_frames[i + 1])
-        meas_ok = (p0 is not None and p1 is not None)
+        dy, dx, speed_kmh_raw, p0, p1, ransac_ok, inlier_ratio, n_tracks, n_inliers = estimate_speed_klt(
+            bev_frames[i], bev_frames[i + 1]
+        )
+
+        # Gate the Kalman measurement update on RANSAC success
+        meas_ok = (p0 is not None and p1 is not None and bool(ransac_ok))
 
         v_pred_mps = kf.predict()
 
-        if USE_KALMAN_SPEED and meas_ok:
+        if meas_ok:
             v_filt_mps = kf.update(speed_kmh_raw / 3.6)
         else:
             v_filt_mps = v_pred_mps
@@ -377,13 +448,18 @@ def process_sequence(device_id: str) -> Tuple[pd.DataFrame, List[int], List[np.n
             "speed_kmh_raw": speed_kmh_raw,
             "speed_kmh_kf": speed_kmh_kf,
             "meas_ok": bool(meas_ok),
+            "ransac_ok": bool(ransac_ok),
+            "inlier_ratio": float(inlier_ratio),
+            "n_tracks": int(n_tracks),
+            "n_inliers": int(n_inliers),
         })
 
         log_step(
             log_entries,
             f"Speed Estimation ({device_id})",
             f"Frames {idx_prev}->{idx_curr}: dy={dy:.2f} px, dx={dx:.2f} px, "
-            f"raw={speed_kmh_raw:.2f} km/h, kf={speed_kmh_kf:.2f} km/h, ok={meas_ok}",
+            f"raw={speed_kmh_raw:.2f} km/h, kf={speed_kmh_kf:.2f} km/h, "
+            f"ransac_ok={ransac_ok}, inliers={n_inliers}/{n_tracks} ({inlier_ratio:.2f}), meas_ok={meas_ok}",
         )
 
     df = pd.DataFrame(results)
@@ -546,6 +622,7 @@ def main() -> None:
             print(f"  Mean  = {float(np.mean(speeds)):.2f} km/h")
             print(f"  Median= {float(np.median(speeds)):.2f} km/h")
             print(f"  Pairs processed: {len(df)}")
+            print(f"  RANSAC ok rate: {float(np.mean(df['ransac_ok'].values)) * 100.0:.1f}%")
 
     if WRITE_VIDEO:
         create_side_by_side_video(DEVICES[0], DEVICES[1], seq[DEVICES[0]], seq[DEVICES[1]])
